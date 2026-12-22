@@ -9,12 +9,18 @@ use strict;
 use warnings;
 use File::Basename qw(dirname);
 use Getopt::Long qw(GetOptions);
+use HTML::Entities qw(encode_entities);
+use HTML::Parser;
 use List::Util qw(min max);
 
 BEGIN {
     push @INC, grep { -d $_ } qw(/usr/local/share/texi2any /usr/share/texi2any);
+    # The fragment callbacks below run in the Perl converter.
+    $ENV{TEXINFO_XS_CONVERT} = 0;
 }
 use Texinfo::Parser 7.3;
+use Texinfo::Structuring;
+use Texinfo::Convert::HTML;
 use Texinfo::Commands;
 use Texinfo::Common;
 use Texinfo::Convert::NodeNameNormalization;
@@ -22,8 +28,9 @@ use Texinfo::Convert::Text;
 
 my $usage = <<'USAGE';
 Usage: texi2md [-I DIR] [-o OUTPUT.md] [INPUT.texi]
+Convert Texinfo to CommonMark with embedded HTML.
   -I, --include DIR   Add a directory to the @include path (repeatable)
-  -o, --output FILE   Write Markdown to FILE (default: standard output)
+  -o, --output FILE   Write CommonMark to FILE (default: standard output)
   -h, --help          Show this help
 Omit INPUT or use - to read from standard input.
 USAGE
@@ -45,27 +52,54 @@ my $input = shift // '-';
 binmode STDERR, ':encoding(UTF-8)';
 
 # Retain texi2any's parser settings and include search order for one input.
-my $parser = Texinfo::Parser::parser({
-    values              => { txicommandconditionals => 1 },
+my %formats = (
     INCLUDE_DIRECTORIES => ['.', dirname($input), @include],
-    EXPANDED_FORMATS    => ['plaintext'],
+    EXPANDED_FORMATS    => ['html'],
+);
+my $parser = Texinfo::Parser::parser({
+    %formats,
+    values => { txicommandconditionals => 1 },
 });
 my $document = $parser->parse_texi_file($input);
-my $errors = $document->parser_errors;
-for my $message (@$errors) {
-    my $file = $message->{file_name} // $input;
-    my $line = $message->{line_nr} // '?';
-    warn "$file:$line: $message->{type}: $message->{text}\n";
-}
-exit 1 if grep { $_->{type} eq 'error' } @$errors;
+report_messages($document->parser_errors);
 
 my $tree = $document->tree;
-my $copying = $document->global_commands_information->{copying};
+my $globals = $document->global_commands_information;
+my $copying = $globals->{copying};
 my $has_top = grep { ($_->{cmdname} // '') eq 'top' } @{$tree->{contents}};
-my @notes;
+my (%html, %section_id, %targets, %html_notes);
+my (%github_ids, %used_ids);
+
+# Conservative subset checked against GitHub's Markdown API in GFM mode.
+my %github_tags = map { $_ => 1 } qw(
+    a b blockquote br code dd del details div dl dt em h1 h2 h3 h4 h5 h6
+    hr i img ins kbd li mark ol p picture pre q rp rt ruby s samp source span strike
+    strong sub summary sup table tbody td tfoot th thead tr tt ul var
+);
+my %replacement = (
+    abbr => 'span', acronym => 'span', small => 'span', big => 'span',
+    cite => 'em', dfn => 'em', u => 'ins', aside => 'blockquote',
+    figure => 'div', figcaption => 'p', center => 'div',
+    header => 'div', footer => 'div', section => 'div', article => 'div',
+    main => 'div', nav => 'div', address => 'p',
+);
+my %attributes = (
+    a => [qw(href name)], img => [qw(src alt width height)],
+    source => [qw(media srcset)],
+    ol => [qw(type start)], ul => ['type'], details => ['open'],
+    td => [qw(colspan rowspan valign width)],
+    th => [qw(colspan rowspan valign width scope)],
+);
+
+prepare_html();
 my $markdown = render($tree);
-for my $i (0 .. $#notes) {
-    $markdown .= '[^' . ($i + 1) . "]: $notes[$i]\n\n";
+my %linked_notes = map { $_ => 1 } $markdown =~ /<a\b[^>]*href="#([^"]+)"/g;
+my @notes;
+for my $id (sort { $html_notes{$a}[0] <=> $html_notes{$b}[0] } keys %html_notes) {
+    push @notes, $html_notes{$id}[1] if $linked_notes{github_id($id)};
+}
+if (@notes) {
+    $markdown .= html_block(github_html("<hr>\n<ol>\n" . join('', @notes) . "</ol>"));
 }
 $markdown =~ s/\n+\z/\n/;
 
@@ -76,6 +110,171 @@ if ($output ne '-') {
 binmode $out, ':encoding(UTF-8)';
 print $out $markdown or die "$output: $!\n";
 close $out or die "$output: $!\n";
+
+sub report_messages {
+    my ($messages) = @_;
+    for my $message (@$messages) {
+        my $file = $message->{file_name} // $input;
+        my $line = $message->{line_nr} // '?';
+        warn "$file:$line: $message->{type}: $message->{text}\n";
+    }
+    exit 1 if grep { $_->{type} eq 'error' } @$messages;
+}
+
+# Run Texinfo's document-wide conversion once. Rendering isolated subtrees
+# would lose index entries, numbering, cross-references and nested markup.
+sub prepare_html {
+    Texinfo::Structuring::associate_internal_references($document);
+    Texinfo::Structuring::sectioning_structure($document);
+    Texinfo::Structuring::construct_nodes_tree($document);
+    Texinfo::Structuring::number_floats($document);
+    Texinfo::Document::setup_indices_sort_strings($document, undef);
+
+    my $converter = Texinfo::Convert::HTML->converter({
+        %formats,
+        NUMBER_SECTIONS => 0, HEADERS => 0, COPIABLE_LINKS => 0,
+        SHOW_TITLE => 1, FORMAT_MENU => 'menu', SPLIT => '',
+        CONTENTS_OUTPUT_LOCATION => 'inline', INLINE_CSS_STYLE => 1,
+        OUTPUT_ENCODING_NAME => 'utf-8', OUTPUT_CHARACTERS => 1,
+    });
+    my $commands = $converter->{commands_conversion};
+    for my $name (keys %$commands) {
+        my $format = $commands->{$name} or next;
+        $commands->{$name} = sub {
+            my ($self, $cmd, $element, $args) = @_;
+            # Keep missing image paths consistent with Markdown in floats.
+            if ($cmd eq 'image' && $args && $args->[0]) {
+                my $extension = $args->[4]{filenametext} || 'png';
+                $extension = ".$extension" unless $extension =~ /^\./;
+                $args->[4]{filenametext} = $extension;
+            }
+            my $fragment = $format->(@_);
+            if ($cmd eq 'itemize' && defined $fragment) {
+                # Texinfo 7.3 can quote a CSS marker with the same double
+                # quotes that delimit the style attribute.
+                $fragment =~ s/list-style-type: "(\\[0-9a-fA-F]+)"/list-style-type: '$1'/g;
+            }
+            if ($Texinfo::Commands::sectioning_heading_commands{$cmd}) {
+                $section_id{$element} = $self->command_id($element);
+            } elsif ($cmd ne 'node' && defined $fragment && length $fragment
+                     && !$self->in_string) {
+                $html{$element} = $fragment;
+            }
+            return $fragment;
+        };
+    }
+    my $index = $converter->type_conversion('index_entry_command');
+    $converter->{types_conversion}{index_entry_command} = sub {
+        my $fragment = $index->(@_);
+        $html{$_[2]} = $fragment if length $fragment;
+        return $fragment;
+    };
+    my $title = $converter->formatting_function('format_titlepage');
+    $converter->{formatting_function}{format_titlepage} = sub {
+        my $fragment = $title->(@_);
+        $html{$globals->{titlepage}} = $fragment if $globals->{titlepage};
+        return $fragment;
+    };
+    # Use Texinfo's numbering and backlink targets in Markdown and HTML alike.
+    $converter->{formatting_function}{format_single_footnote} = sub {
+        my ($self, $command, $id, $number, $href) = @_;
+        my $body = $self->convert_tree_new_formatting_context(
+            $command->{contents}[0], "footnote $number $id");
+        my $back = qq{<a href="$href" title="Back to reference $number">&#8617;</a>};
+        $body =~ s{</p>\s*\z}{ $back</p>} or $body .= $back;
+        my $fragment = qq{<li id="$id">$body</li>\n};
+        $html_notes{$id} = [$number, $fragment];
+        return $fragment;
+    };
+    my $full = $converter->convert($document);
+    report_messages($converter->get_converter_errors);
+    %targets = map { $_ => 1 } $full =~ /href="#([^"]+)"/g;
+}
+
+# GitHub lowercases IDs but leaves href fragments alone. Allocate the same
+# ID for forward references and their targets, including case-only variants.
+sub github_id {
+    my ($original) = @_;
+    return $github_ids{$original} if exists $github_ids{$original};
+    my $base = lc $original;
+    my $id = $base;
+    my $suffix = 1;
+    while ($used_ids{$id}) {
+        $id = $base . '-' . $suffix++;
+    }
+    $used_ids{$id} = 1;
+    return $github_ids{$original} = $id;
+}
+
+# Filter only HTML fragments. Parsing the finished Markdown as HTML would
+# rewrite literal examples, code spans and angle-bracket autolinks.
+sub github_html {
+    my ($fragment) = @_;
+    return $fragment unless defined $fragment && $fragment =~ /</;
+    my $result = '';
+    my $parser = HTML::Parser->new(api_version => 3);
+    $parser->ignore_elements(qw(script style iframe object template));
+    $parser->handler(text => sub {
+        my ($text) = @_;
+        $text =~ s/</&lt;/g;
+        $result .= $text;
+    }, 'text');
+    $parser->handler(start => sub {
+        my ($original, $attr) = @_;
+        my $tag = $replacement{$original} // $original;
+        return unless $github_tags{$tag};
+        # Keep the element meaningful when GitHub removes the inline CSS.
+        if ($original eq 'small' || $original eq 'big') {
+            my $size = $original eq 'small' ? 'smaller' : 'larger';
+            $attr->{style} = "font-size: $size;" . ($attr->{style} // '');
+        }
+        $attr->{align} = 'center' if $original eq 'center';
+        if (($attr->{style} // '') =~ /(?:^|;)\s*text-align:\s*(left|right|center|justify)\b/i) {
+            $attr->{align} = lc $1;
+        }
+        my @allowed = qw(id title lang dir);
+        push @allowed, 'align' if $tag =~ /^(?:div|p|h[1-6]|img|table|tr|td|th)$/;
+        push @allowed, @{$attributes{$tag} // []};
+        push @allowed, 'style';
+        $result .= "<$tag";
+        for my $name (@allowed) {
+            my $value = $attr->{$name};
+            next unless defined $value;
+            $value = github_id($value) if $name eq 'id' || $name eq 'name';
+            next if $name eq 'srcset' && $value =~ /(?:^|[,\s])(?!https?:)[a-z][a-z0-9+.-]*:/i;
+            if ($name eq 'href' || $name eq 'src') {
+                $value =~ s/[\x00-\x1f\x7f]//g;
+                $value =~ s/^\s+//;
+                next if $value =~ /^[a-z][a-z0-9+.-]*:/i
+                    && $value !~ /^(?:https?|mailto):/i;
+                $value = '#' . github_id($1) if $name eq 'href' && $value =~ /^#(.+)$/;
+            }
+            $value = encode_entities($value, q{<>&"});
+            # A line break or table delimiter can change the Markdown parse
+            # before the renderer gets a chance to discard the attribute.
+            $value =~ s/([\r\n|])/sprintf('&#%d;', ord($1))/ge if $name eq 'style';
+            $result .= qq{ $name="$value"};
+        }
+        $result .= '>';
+    }, 'tagname, attr');
+    $parser->handler(end => sub {
+        my ($original) = @_;
+        my $tag = $replacement{$original} // $original;
+        return if $tag =~ /^(?:br|hr|img|source)$/;
+        $result .= "</$tag>" if $github_tags{$tag};
+    }, 'tagname');
+    $parser->parse($fragment)->eof;
+    return $result;
+}
+
+sub html_block {
+    my ($fragment) = @_;
+    return '' unless defined $fragment && $fragment =~ /\S/;
+    # A blank line ends most CommonMark HTML blocks.
+    $fragment =~ s{(<pre\b.*?</pre>)|\n(?:[ \t]*\n)+}{defined $1 ? $1 : "\n"}gse;
+    $fragment =~ s/\s+\z//;
+    return "$fragment\n\n";
+}
 
 sub plain {
     my ($element) = @_;
@@ -88,7 +287,8 @@ sub plain {
 
 sub escape_text {
     my ($text) = @_;
-    $text =~ s/([\\`*_\[\]<>])/\\$1/g;
+    # Keep literal pipes and tildes literal even with GFM extensions enabled.
+    $text =~ s/([\\`*_\[\]<>|~])/\\$1/g;
     return $text;
 }
 
@@ -125,36 +325,6 @@ sub render_list {
     return "$result\n";
 }
 
-sub render_multitable {
-    my ($columns, @sections) = @_;
-    return '' unless $columns;
-    my $separator = '|' . (' --- |' x $columns) . "\n";
-    my $result = '';
-    for my $section (@sections) {
-        my $type = $section->{type} // '';
-        next unless $type =~ /^multitable_(head|body)$/;
-        if (!$result && $type eq 'multitable_body') {
-            $result = '|' . ('   |' x $columns) . "\n$separator";
-        }
-        for my $row (@{$section->{contents} // []}) {
-            next unless ($row->{type} // '') eq 'row';
-            my @cells;
-            for my $cell (@{$row->{contents}}) {
-                next unless $cell->{extra}{cell_number};
-                my $text = render_children(@{$cell->{contents} // []});
-                $text =~ s/\s+\z//;
-                $text =~ s/\n+/ /g;
-                $text =~ s/\|/\\|/g;
-                push @cells, $text;
-            }
-            push @cells, '' while @cells < $columns;
-            $result .= '| ' . join(' | ', @cells) . " |\n";
-        }
-        $result .= $separator if $type eq 'multitable_head';
-    }
-    return "$result\n";
-}
-
 sub render {
     my ($element) = @_;
     return '' unless $element;
@@ -162,7 +332,7 @@ sub render {
     my $type = $element->{type} // '';
     my @children = @{$element->{contents} // []};
 
-    return '' if $type =~ /^(preamble_.*|empty_line|ignorable_spaces_after_command)$/;
+    return '' if $type =~ /^(preamble_before_beginning|empty_line|ignorable_spaces_after_command)$/;
     return escape_text($element->{text}) if exists $element->{text};
     if ($type eq 'paragraph') {
         my $body = render_children(@children);
@@ -170,11 +340,6 @@ sub render {
         $body =~ s/^(#{1,6}|[-+])(?=\s)/\\$1/gm;
         $body =~ s/^(\d+)\.(?=\s)/$1\\./gm;
         return length($body) ? "$body\n\n" : '';
-    }
-    if ($type eq 'def_line') {
-        my $signature = plain($element);
-        chomp $signature;
-        return code_span($signature) . "\n\n";
     }
     return render_children(@children) unless $cmd;
 
@@ -187,12 +352,21 @@ sub render {
     if ($Texinfo::Commands::sectioning_heading_commands{$cmd}) {
         my $level = max(1, Texinfo::Common::section_level($element) + $has_top);
         my $title = render($args[0] // shift @children);
-        return ('#' x $level) . " $title\n\n" . render_children(@children);
+        my $id = $section_id{$element};
+        my $anchor = '';
+        if (defined $id && $targets{$id}) {
+            $anchor = '<a id="' . github_id($id) . qq{"></a>\n\n};
+        }
+        return $anchor . ('#' x $level) . " $title\n\n" . render_children(@children);
     }
     if ($cmd eq 'node' || $cmd eq 'anchor') {
         my $id = $element->{extra}{normalized};
-        my $anchor = defined $id ? qq{<a id="$id"></a>} : '';
+        my $anchor = defined $id ? '<a id="' . github_id($id) . '"></a>' : '';
         return $anchor if $cmd eq 'anchor';
+        my $number = $element->{extra}{node_number};
+        if ($number && !$document->nodes_list->[$number - 1]{associated_section}) {
+            $anchor .= "\n\n#### " . render($args[0]);
+        }
         return "$anchor\n\n" . render_children(@children);
     }
     if ($cmd eq 'insertcopying' && $copying) {
@@ -200,7 +374,13 @@ sub render {
         shift @body; # arguments_line
         return render_children(@body);
     }
-    if ($Texinfo::Commands::preformatted_commands{$cmd} || $cmd eq 'verbatim') {
+    my $fragment = github_html($html{$element});
+    return qq{<hr style="break-after: page">\n\n} if $cmd eq 'page';
+    return "$fragment\n" if $cmd eq 'html' && defined $fragment;
+    if ($cmd =~ /^(?:small)?(?:example|lisp)$/ || $cmd eq 'verbatim') {
+        # Fences cannot represent links, annotations or styled sample text.
+        return html_block($fragment) if defined $fragment
+            && $fragment =~ /<pre\b[^>]*>.*?<(?!\/pre>)[a-z]/s;
         my $lang = $cmd =~ /lisp$/ ? 'lisp' : plain($args[0]);
         $lang = '' unless $lang =~ /^[\w.+-]+$/;
         my $body = plain($element);
@@ -209,40 +389,32 @@ sub render {
         return "$fence$lang\n$body$fence\n\n";
     }
     if ($cmd eq 'itemize' || $cmd eq 'enumerate') {
-        return render_list($cmd, plain($args[0]), @children);
+        my $marker = plain($args[0]);
+        return html_block($fragment) if $cmd eq 'enumerate' && $marker =~ /[a-z]/i;
+        return html_block($fragment) if $cmd eq 'itemize' && $marker !~ /^(?:\x{2022})?$/;
+        return render_list($cmd, $marker, @children);
     }
-    if ($cmd eq 'multitable') {
-        return render_multitable($element->{extra}{max_columns}, @children);
-    }
-    if ($cmd =~ /^(small)?quotation$/) {
+    if ($cmd eq 'quotation' && !length plain($args[0])
+        && !grep { ($_->{cmdname} // '') eq 'author' } @children) {
         my $body = render_children(@children);
         $body =~ s/\n+\z//;
         $body =~ s/^/> /gm;
         return "$body\n\n";
     }
-    if ($cmd eq 'item' || $cmd eq 'itemx') {
-        return '**' . render_children(@children) . "**  \n";
-    }
-    return '' if $cmd eq 'end' || exists $Texinfo::Commands::line_commands{$cmd};
-    my $block = $Texinfo::Commands::block_commands{$cmd};
-    if ($block) {
-        return '' if $block =~ /^(menu|raw|format_raw|region)$/;
-        return render_children(@children);
+    if (exists $Texinfo::Commands::block_commands{$cmd}
+        || exists $Texinfo::Commands::line_commands{$cmd}
+        || $type eq 'index_entry_command') {
+        return html_block($fragment);
     }
 
     if ($Texinfo::Commands::brace_code_commands{$cmd}) {
+        return $fragment if defined $fragment && $fragment =~ /^<[^>]+>.*?<[a-z]/s;
         return code_span(plain($element));
     }
     return '**' . render_children(@children) . '**' if $cmd =~ /^(strong|b)$/;
     return '*' . render_children(@children) . '*' if $cmd =~ /^(emph|i|var|dfn|cite)$/;
     return "  \n" if $cmd eq '*';
-    if ($cmd eq 'footnote') {
-        my $note = render_children(@children);
-        $note =~ s/\n+\z//;
-        $note =~ s/\n/\n    /g;
-        push @notes, $note;
-        return '[^' . scalar(@notes) . ']';
-    }
+    return $fragment if $cmd eq 'footnote';
     if ($cmd =~ /^(url|uref|email|image)$/) {
         my $url = plain($children[0]);
         my $label;
@@ -261,9 +433,13 @@ sub render {
     if ($cmd =~ /^(xref|pxref|ref)$/) {
         my $label = render($children[2]) || render($children[1]) || render($children[0]);
         my $prefix = $cmd eq 'xref' ? 'See ' : $cmd eq 'pxref' ? 'see ' : '';
-        return "$prefix$label" if plain($children[3]) || plain($children[4]);
+        return $fragment // "$prefix$label"
+            if plain($children[3]) || plain($children[4]) || plain($children[0]) =~ /^\(/;
         my $id = Texinfo::Convert::NodeNameNormalization::convert_to_node_identifier($children[0]);
+        $id = github_id($id);
         return $prefix . "[$label](#$id)";
     }
+    return $fragment // '' if ($Texinfo::Commands::brace_commands{$cmd} // '') eq 'inline';
+    return $fragment if defined $fragment && $html{$element} =~ /<|&/;
     return escape_text(plain($element));
 }
