@@ -1,0 +1,269 @@
+#!/usr/bin/env perl
+# Adapted from GNU texi2any 7.3 by Patrice Dumas.
+# Copyright 2010-2026 Free Software Foundation, Inc.
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Modified 2026-12-22 to emit Markdown directly from the Texinfo tree.
+# Distributed without warranty. See COPYING.
+
+use strict;
+use warnings;
+use File::Basename qw(dirname);
+use Getopt::Long qw(GetOptions);
+use List::Util qw(min max);
+
+BEGIN {
+    push @INC, grep { -d $_ } qw(/usr/local/share/texi2any /usr/share/texi2any);
+}
+use Texinfo::Parser 7.3;
+use Texinfo::Commands;
+use Texinfo::Common;
+use Texinfo::Convert::NodeNameNormalization;
+use Texinfo::Convert::Text;
+
+my $usage = <<'USAGE';
+Usage: texi2md [-I DIR] [-o OUTPUT.md] [INPUT.texi]
+  -I, --include DIR   Add a directory to the @include path (repeatable)
+  -o, --output FILE   Write Markdown to FILE (default: standard output)
+  -h, --help          Show this help
+Omit INPUT or use - to read from standard input.
+USAGE
+
+my (@include, $help);
+my $output = '-';
+Getopt::Long::Configure('gnu_getopt');
+GetOptions(
+    'include|I=s@' => \@include,
+    'output|o=s'   => \$output,
+    'help|h'       => \$help,
+) or die $usage;
+if ($help) {
+    print $usage;
+    exit 0;
+}
+die $usage if @ARGV > 1;
+my $input = shift // '-';
+binmode STDERR, ':encoding(UTF-8)';
+
+# Retain texi2any's parser settings and include search order for one input.
+my $parser = Texinfo::Parser::parser({
+    values              => { txicommandconditionals => 1 },
+    INCLUDE_DIRECTORIES => ['.', dirname($input), @include],
+    EXPANDED_FORMATS    => ['plaintext'],
+});
+my $document = $parser->parse_texi_file($input);
+my $errors = $document->parser_errors;
+for my $message (@$errors) {
+    my $file = $message->{file_name} // $input;
+    my $line = $message->{line_nr} // '?';
+    warn "$file:$line: $message->{type}: $message->{text}\n";
+}
+exit 1 if grep { $_->{type} eq 'error' } @$errors;
+
+my $tree = $document->tree;
+my $copying = $document->global_commands_information->{copying};
+my $has_top = grep { ($_->{cmdname} // '') eq 'top' } @{$tree->{contents}};
+my @notes;
+my $markdown = render($tree);
+for my $i (0 .. $#notes) {
+    $markdown .= '[^' . ($i + 1) . "]: $notes[$i]\n\n";
+}
+$markdown =~ s/\n+\z/\n/;
+
+my $out = \*STDOUT;
+if ($output ne '-') {
+    open $out, '>', $output or die "$output: $!\n";
+}
+binmode $out, ':encoding(UTF-8)';
+print $out $markdown or die "$output: $!\n";
+close $out or die "$output: $!\n";
+
+sub plain {
+    my ($element) = @_;
+    return '' unless $element;
+    return Texinfo::Convert::Text::convert_to_text($element, {
+        enabled_encoding => 'utf-8',
+        _code_state => 1,
+    });
+}
+
+sub escape_text {
+    my ($text) = @_;
+    $text =~ s/([\\`*_\[\]<>])/\\$1/g;
+    return $text;
+}
+
+sub ticks {
+    my ($text, $minimum) = @_;
+    my @runs = $text =~ /(`+)/g;
+    return '`' x max($minimum, map { length($_) + 1 } @runs);
+}
+
+sub code_span {
+    my ($text) = @_;
+    my $ticks = ticks($text, 1);
+    $text = " $text " if $text =~ /^`|`\z|^ .+ \z/;
+    return $ticks . $text . $ticks;
+}
+
+sub render_children {
+    return join '', map { render($_) } @_;
+}
+
+sub render_list {
+    my ($cmd, $start, @items) = @_;
+    my $number = $start =~ /^\d+$/ ? $start : 1;
+    my $result = '';
+    for my $item (@items) {
+        next unless ($item->{cmdname} // '') eq 'item';
+        my $marker = $cmd eq 'itemize' ? '- ' : $number++ . '. ';
+        my $indent = ' ' x length($marker);
+        my $body = render_children(@{$item->{contents} // []});
+        $body =~ s/\n+\z//;
+        $body =~ s/\n(?=.)/\n$indent/g;
+        $result .= "$marker$body\n";
+    }
+    return "$result\n";
+}
+
+sub render_multitable {
+    my ($columns, @sections) = @_;
+    return '' unless $columns;
+    my $separator = '|' . (' --- |' x $columns) . "\n";
+    my $result = '';
+    for my $section (@sections) {
+        my $type = $section->{type} // '';
+        next unless $type =~ /^multitable_(head|body)$/;
+        if (!$result && $type eq 'multitable_body') {
+            $result = '|' . ('   |' x $columns) . "\n$separator";
+        }
+        for my $row (@{$section->{contents} // []}) {
+            next unless ($row->{type} // '') eq 'row';
+            my @cells;
+            for my $cell (@{$row->{contents}}) {
+                next unless $cell->{extra}{cell_number};
+                my $text = render_children(@{$cell->{contents} // []});
+                $text =~ s/\s+\z//;
+                $text =~ s/\n+/ /g;
+                $text =~ s/\|/\\|/g;
+                push @cells, $text;
+            }
+            push @cells, '' while @cells < $columns;
+            $result .= '| ' . join(' | ', @cells) . " |\n";
+        }
+        $result .= $separator if $type eq 'multitable_head';
+    }
+    return "$result\n";
+}
+
+sub render {
+    my ($element) = @_;
+    return '' unless $element;
+    my $cmd = $element->{cmdname} // '';
+    my $type = $element->{type} // '';
+    my @children = @{$element->{contents} // []};
+
+    return '' if $type =~ /^(preamble_.*|empty_line|ignorable_spaces_after_command)$/;
+    return escape_text($element->{text}) if exists $element->{text};
+    if ($type eq 'paragraph') {
+        my $body = render_children(@children);
+        $body =~ s/\n+\z//;
+        $body =~ s/^(#{1,6}|[-+])(?=\s)/\\$1/gm;
+        $body =~ s/^(\d+)\.(?=\s)/$1\\./gm;
+        return length($body) ? "$body\n\n" : '';
+    }
+    if ($type eq 'def_line') {
+        my $signature = plain($element);
+        chomp $signature;
+        return code_span($signature) . "\n\n";
+    }
+    return render_children(@children) unless $cmd;
+
+    # Section and block arguments are separate from their body in 7.3.
+    my @args;
+    if (@children && ($children[0]{type} // '') eq 'arguments_line') {
+        my $line = shift @children;
+        @args = @{$line->{contents} // []};
+    }
+    if ($Texinfo::Commands::sectioning_heading_commands{$cmd}) {
+        my $level = max(1, Texinfo::Common::section_level($element) + $has_top);
+        my $title = render($args[0] // shift @children);
+        return ('#' x $level) . " $title\n\n" . render_children(@children);
+    }
+    if ($cmd eq 'node' || $cmd eq 'anchor') {
+        my $id = $element->{extra}{normalized};
+        my $anchor = defined $id ? qq{<a id="$id"></a>} : '';
+        return $anchor if $cmd eq 'anchor';
+        return "$anchor\n\n" . render_children(@children);
+    }
+    if ($cmd eq 'insertcopying' && $copying) {
+        my @body = @{$copying->{contents}};
+        shift @body; # arguments_line
+        return render_children(@body);
+    }
+    if ($Texinfo::Commands::preformatted_commands{$cmd} || $cmd eq 'verbatim') {
+        my $lang = $cmd =~ /lisp$/ ? 'lisp' : plain($args[0]);
+        $lang = '' unless $lang =~ /^[\w.+-]+$/;
+        my $body = plain($element);
+        $body .= "\n" unless $body =~ /\n\z/;
+        my $fence = ticks($body, 3);
+        return "$fence$lang\n$body$fence\n\n";
+    }
+    if ($cmd eq 'itemize' || $cmd eq 'enumerate') {
+        return render_list($cmd, plain($args[0]), @children);
+    }
+    if ($cmd eq 'multitable') {
+        return render_multitable($element->{extra}{max_columns}, @children);
+    }
+    if ($cmd =~ /^(small)?quotation$/) {
+        my $body = render_children(@children);
+        $body =~ s/\n+\z//;
+        $body =~ s/^/> /gm;
+        return "$body\n\n";
+    }
+    if ($cmd eq 'item' || $cmd eq 'itemx') {
+        return '**' . render_children(@children) . "**  \n";
+    }
+    return '' if $cmd eq 'end' || exists $Texinfo::Commands::line_commands{$cmd};
+    my $block = $Texinfo::Commands::block_commands{$cmd};
+    if ($block) {
+        return '' if $block =~ /^(menu|raw|format_raw|region)$/;
+        return render_children(@children);
+    }
+
+    if ($Texinfo::Commands::brace_code_commands{$cmd}) {
+        return code_span(plain($element));
+    }
+    return '**' . render_children(@children) . '**' if $cmd =~ /^(strong|b)$/;
+    return '*' . render_children(@children) . '*' if $cmd =~ /^(emph|i|var|dfn|cite)$/;
+    return "  \n" if $cmd eq '*';
+    if ($cmd eq 'footnote') {
+        my $note = render_children(@children);
+        $note =~ s/\n+\z//;
+        $note =~ s/\n/\n    /g;
+        push @notes, $note;
+        return '[^' . scalar(@notes) . ']';
+    }
+    if ($cmd =~ /^(url|uref|email|image)$/) {
+        my $url = plain($children[0]);
+        my $label;
+        if ($cmd eq 'image') {
+            $label = render($children[3]) || escape_text($url);
+            my $extension = plain($children[4]) || 'png';
+            $url .= ($extension =~ /^\./ ? '' : '.') . $extension;
+        } else {
+            $label = render($children[2]) || render($children[1]) || escape_text($url);
+        }
+        $url = "mailto:$url" if $cmd eq 'email';
+        $url =~ s/([ ()<>])/sprintf('%%%02X', ord($1))/ge;
+        my $prefix = $cmd eq 'image' ? '!' : '';
+        return $prefix . "[$label]($url)";
+    }
+    if ($cmd =~ /^(xref|pxref|ref)$/) {
+        my $label = render($children[2]) || render($children[1]) || render($children[0]);
+        my $prefix = $cmd eq 'xref' ? 'See ' : $cmd eq 'pxref' ? 'see ' : '';
+        return "$prefix$label" if plain($children[3]) || plain($children[4]);
+        my $id = Texinfo::Convert::NodeNameNormalization::convert_to_node_identifier($children[0]);
+        return $prefix . "[$label](#$id)";
+    }
+    return escape_text(plain($element));
+}
